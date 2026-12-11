@@ -32,6 +32,193 @@ const QUALITY_STAKE_SOL = 0.35;
 const MAX_OPEN_POSITIONS = 5;
 const PACE_STAKE_SOL = 0.02;
 
+// ---------------------------------------------------------------------------
+// Flow risk governor (conservative overlay, added in polish pass)
+// ---------------------------------------------------------------------------
+// Design notes:
+// - This layer can only shrink or delay quality entries. It never widens a
+//   gate, never raises a stake above the caller's base stake, and never
+//   touches exit logic, so the proven core behaviour stays intact.
+// - Three independent brakes share one small state object:
+//   1. Per-mint re-entry cooldown after any recorded quality exit.
+//   2. A global loss-streak brake that scales stakes down after a run of
+//      weak exits, released only by a clearly strong exit.
+//   3. A flow-decay score that trims stake when recent sell flow dominates
+//      buy flow or when a mint is getting old.
+// - All inputs are plain numbers/strings supplied by the caller, which keeps
+//   the module deterministic and trivially testable in isolation.
+
+const RISK_REENTRY_COOLDOWN_SLOTS = 300;
+const RISK_LOSS_STREAK_WINDOW = 3;
+const RISK_LOSS_STREAK_AVG_RATIO = 0.95;
+const RISK_LOSS_STREAK_SCALE = 0.7;
+const RISK_RECOVERY_RATIO = 1.15;
+const RISK_FLOW_SCALE_FLOOR = 0.85;
+const RISK_FLOW_SCALE_CEILING = 1.0;
+
+type MintRiskState = {
+  lastExitSlot: number;
+  exitCount: number;
+  lastExitRatio: number;
+};
+
+type RiskGovernorSnapshot = {
+  trackedMints: number;
+  recentExitRatios: number[];
+  lossStreakBrakeActive: boolean;
+  totalRecordedExits: number;
+};
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  if (value < 0) return 0;
+  if (value > 1) return 1;
+  return value;
+}
+
+// Pure score in [0, 1]: 1 means healthy, still-young buy-led flow;
+// 0 means sell-led flow on an old mint. Negative or non-finite inputs are
+// treated as zero flow rather than trusted, so bad data trims stake instead
+// of inflating it.
+export function flowDecayScore(
+  windowBuySol: number,
+  windowSellSol: number,
+  ageSlots: number,
+): number {
+  const buy = Number.isFinite(windowBuySol) && windowBuySol > 0 ? windowBuySol : 0;
+  const sell = Number.isFinite(windowSellSol) && windowSellSol > 0 ? windowSellSol : 0;
+  const age = Number.isFinite(ageSlots) && ageSlots > 0 ? ageSlots : 0;
+  const total = buy + sell;
+  const buyShare = total > 0 ? buy / total : 0.5;
+  // Age factor decays smoothly: fresh mints keep most of their score,
+  // mints several thousand slots old keep only a small remainder.
+  const ageFactor = 1 / (1 + age / 1500);
+  const flowFactor = 0.25 + 0.75 * buyShare;
+  return clamp01(flowFactor * (0.35 + 0.65 * ageFactor));
+}
+
+export class FlowRiskGovernor {
+  private readonly byMint = new Map<string, MintRiskState>();
+  private readonly recentExitRatios: number[] = [];
+  private lossStreakBrakeActive = false;
+  private totalRecordedExits = 0;
+
+  canReenter(mint: string, currentSlot: number): boolean {
+    const state = this.byMint.get(mint);
+    if (!state) return true;
+    if (!Number.isFinite(currentSlot)) return false;
+    return currentSlot - state.lastExitSlot >= RISK_REENTRY_COOLDOWN_SLOTS;
+  }
+
+  cooldownRemainingSlots(mint: string, currentSlot: number): number {
+    const state = this.byMint.get(mint);
+    if (!state || !Number.isFinite(currentSlot)) return 0;
+    const remaining = RISK_REENTRY_COOLDOWN_SLOTS - (currentSlot - state.lastExitSlot);
+    return remaining > 0 ? remaining : 0;
+  }
+
+  recordExit(mint: string, exitSlot: number, exitRatio: number): void {
+    const ratio = Number.isFinite(exitRatio) && exitRatio > 0 ? exitRatio : 0;
+    const slot = Number.isFinite(exitSlot) ? exitSlot : 0;
+    const previous = this.byMint.get(mint);
+    this.byMint.set(mint, {
+      // Slot regression guard: a late or replayed exit record carrying an
+      // older slot must never move the cooldown window backwards, otherwise
+      // a mint could re-enter earlier than the cooldown intends.
+      lastExitSlot: Math.max(slot, previous?.lastExitSlot ?? slot),
+      exitCount: (previous?.exitCount ?? 0) + 1,
+      lastExitRatio: ratio,
+    });
+    this.totalRecordedExits += 1;
+    this.recentExitRatios.push(ratio);
+    if (this.recentExitRatios.length > RISK_LOSS_STREAK_WINDOW) {
+      this.recentExitRatios.shift();
+    }
+    if (ratio >= RISK_RECOVERY_RATIO) {
+      this.lossStreakBrakeActive = false;
+      return;
+    }
+    if (this.recentExitRatios.length === RISK_LOSS_STREAK_WINDOW) {
+      const sum = this.recentExitRatios.reduce((acc, value) => acc + value, 0);
+      const average = sum / RISK_LOSS_STREAK_WINDOW;
+      // Epsilon guard: an average that is mathematically exactly at the
+      // threshold can land a hair below it in floating point (three exits
+      // of 0.95 average to 0.949999...), which must not engage the brake.
+      if (average < RISK_LOSS_STREAK_AVG_RATIO - 1e-9) {
+        this.lossStreakBrakeActive = true;
+      }
+    }
+  }
+
+  stakeMultiplier(): number {
+    return this.lossStreakBrakeActive ? RISK_LOSS_STREAK_SCALE : 1;
+  }
+
+  scaledStake(baseStakeSol: number, mint: string, currentSlot: number): number {
+    if (!Number.isFinite(baseStakeSol) || baseStakeSol <= 0) return 0;
+    if (!this.canReenter(mint, currentSlot)) return 0;
+    return baseStakeSol * this.stakeMultiplier();
+  }
+
+  exitCountFor(mint: string): number {
+    return this.byMint.get(mint)?.exitCount ?? 0;
+  }
+
+  snapshot(): RiskGovernorSnapshot {
+    return {
+      trackedMints: this.byMint.size,
+      recentExitRatios: [...this.recentExitRatios],
+      lossStreakBrakeActive: this.lossStreakBrakeActive,
+      totalRecordedExits: this.totalRecordedExits,
+    };
+  }
+}
+
+export const flowRiskGovernor = new FlowRiskGovernor();
+
+// Single entry point for the order loop: returns 0 while a mint is cooling
+// down, otherwise the base stake trimmed by the loss-streak brake and by the
+// flow-decay score (scale stays inside [0.85, 1.0] for the flow component).
+export function riskAdjustedQualityStake(
+  baseStakeSol: number,
+  mint: string,
+  currentSlot: number,
+  windowBuySol: number,
+  windowSellSol: number,
+  ageSlots: number,
+): number {
+  const governed = flowRiskGovernor.scaledStake(baseStakeSol, mint, currentSlot);
+  if (governed <= 0) return 0;
+  const score = flowDecayScore(windowBuySol, windowSellSol, ageSlots);
+  const flowScale =
+    RISK_FLOW_SCALE_FLOOR + (RISK_FLOW_SCALE_CEILING - RISK_FLOW_SCALE_FLOOR) * score;
+  return governed * flowScale;
+}
+
+export function recordQualityExitForRisk(
+  mint: string,
+  exitSlot: number,
+  exitRatio: number,
+): void {
+  flowRiskGovernor.recordExit(mint, exitSlot, exitRatio);
+}
+
+// Read-only diagnostics for logging/telemetry. Edge semantics, by design:
+// - Cooldown opens exactly at lastExitSlot + 300 (inclusive boundary).
+// - The loss-streak brake engages only when the 3-exit average is strictly
+//   below 0.95; an average of exactly 0.95 leaves stakes untouched.
+// - Recovery releases the brake at a single exit ratio of 1.15 or better,
+//   even if the trailing window still looks weak.
+// - A recorded exit with a regressed slot never shortens a cooldown.
+export function riskGovernorDiagnostics(): RiskGovernorSnapshot & {
+  currentStakeMultiplier: number;
+} {
+  return {
+    ...flowRiskGovernor.snapshot(),
+    currentStakeMultiplier: flowRiskGovernor.stakeMultiplier(),
+  };
+}
+
 const P = {
   // quality entry gates
   minAgeSlots: 40,
